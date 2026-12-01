@@ -21,6 +21,13 @@ type FileState struct {
 	Size     int64     `json:"size"`
 	ModTime  time.Time `json:"mod_time"`
 	Uploaded time.Time `json:"uploaded,omitempty"`
+
+	// The remote object as the server described it when this device last
+	// uploaded or downloaded it. Pull compares these server-side values, so
+	// clock differences between this device and the server don't matter.
+	RemoteETag    string    `json:"remote_etag,omitempty"`
+	RemoteModTime time.Time `json:"remote_mod_time,omitempty"`
+	RemoteSize    int64     `json:"remote_size,omitempty"`
 }
 
 type SyncState struct {
@@ -147,6 +154,18 @@ func (s *SyncState) UpdateFile(relativePath string, info os.FileInfo, hash strin
 	}
 }
 
+// SetRemote records the server's description of the object this device just
+// transferred.
+func (s *SyncState) SetRemote(relativePath, etag string, modTime time.Time, size int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if f, ok := s.Files[relativePath]; ok {
+		f.RemoteETag = etag
+		f.RemoteModTime = modTime
+		f.RemoteSize = size
+	}
+}
+
 func (s *SyncState) MarkUploaded(relativePath string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -200,6 +219,12 @@ func (s *SyncState) SetMCPBaseline(servers MCPServers) error {
 	}
 	s.MCPBaseline = data
 	return nil
+}
+
+// HashBytes returns the same digest HashFile returns for a file holding data.
+func HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 func HashFile(path string) (string, error) {
