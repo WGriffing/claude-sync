@@ -6,14 +6,22 @@
 
 *Encrypted with [age](https://github.com/FiloSottile/age) • R2 / S3 / GCS / WebDAV supported*
 
-[![Release](https://img.shields.io/github/v/release/tawanorg/claude-sync)](https://github.com/tawanorg/claude-sync/releases)
+[![Release](https://img.shields.io/github/v/release/WGriffing/claude-sync)](https://github.com/WGriffing/claude-sync/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![npm](https://img.shields.io/npm/v/@tawandotorg/claude-sync)](https://www.npmjs.com/package/@tawandotorg/claude-sync)
-[![Socket Badge](https://badge.socket.dev/npm/package/@tawandotorg/claude-sync/1.11.1)](https://badge.socket.dev/npm/package/@tawandotorg/claude-sync/1.11.1)
 
 [Quick Start](#quick-start) • [Setup Guide](#setup-guide) • [Commands](#commands) • [Shell Integration](#shell-integration) • [Security](#security)
 
 </div>
+
+> [!NOTE]
+> **This is a fork of [tawanorg/claude-sync](https://github.com/tawanorg/claude-sync)**, which is the original project; credit for claude-sync goes to its author. The fork exists to fix multi-machine sync bugs that can lose Claude Code transcript data, and the fixes are offered upstream as pull requests. If upstream merges them, prefer upstream.
+>
+> Differences from upstream:
+> - `claude-sync update` and `claude-sync changelog` use this repository's [releases](https://github.com/WGriffing/claude-sync/releases), tagged `vX.Y.Z-wg.N` (built on upstream `X.Y.Z`).
+> - Releases are GitHub binaries only; nothing is published to npm. Install from the [latest release](https://github.com/WGriffing/claude-sync/releases/latest) instead of `npm install`.
+> - Sync fixes are listed in each release's notes.
+>
+> Report problems with this fork in [its issues](https://github.com/WGriffing/claude-sync/issues), not upstream.
 
 ---
 
