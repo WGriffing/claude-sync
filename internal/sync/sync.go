@@ -87,6 +87,14 @@ func NewSyncer(cfg *config.Config, quiet bool) (*Syncer, error) {
 		return nil, fmt.Errorf("failed to create encryptor: %w", err)
 	}
 
+	stateDir := cfg.StateDirOverride
+	if stateDir == "" {
+		stateDir = config.ConfigDirPath()
+	}
+	if err := acquireProcessLock(stateDir, quiet); err != nil {
+		return nil, err
+	}
+
 	// Use overridden state path if provided, otherwise use default
 	var state *SyncState
 	if cfg.StateDirOverride != "" {
