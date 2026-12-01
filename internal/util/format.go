@@ -35,11 +35,15 @@ func FormatSize(size int64) string {
 	}
 }
 
-// CompareVersions performs a simple semver comparison.
+// CompareVersions compares MAJOR.MINOR.PATCH versions with an optional fork
+// build suffix (1.17.2-wg.3). A suffixed build sorts after the same plain
+// version, and builds compare by their number.
 // Returns -1 if v1 < v2, 0 if equal, 1 if v1 > v2.
 func CompareVersions(v1, v2 string) int {
-	parts1 := strings.Split(v1, ".")
-	parts2 := strings.Split(v2, ".")
+	core1, build1 := splitBuild(v1)
+	core2, build2 := splitBuild(v2)
+	parts1 := strings.Split(core1, ".")
+	parts2 := strings.Split(core2, ".")
 
 	for i := 0; i < 3; i++ {
 		var p1, p2 int
@@ -58,7 +62,27 @@ func CompareVersions(v1, v2 string) int {
 		}
 	}
 
+	switch {
+	case build1 < build2:
+		return -1
+	case build1 > build2:
+		return 1
+	}
 	return 0
+}
+
+// splitBuild separates "1.17.2-wg.3" into "1.17.2" and 3. Versions without a
+// numeric build suffix return build 0.
+func splitBuild(v string) (string, int) {
+	core, suffix, found := strings.Cut(v, "-")
+	if !found {
+		return v, 0
+	}
+	build := 0
+	if i := strings.LastIndex(suffix, "."); i >= 0 {
+		_, _ = fmt.Sscanf(suffix[i+1:], "%d", &build)
+	}
+	return core, build
 }
 
 // GetBinaryName returns the platform-specific binary name for claude-sync.
