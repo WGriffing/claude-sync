@@ -2,6 +2,8 @@ package sync
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,10 +17,17 @@ import (
 	"github.com/tawanorg/claude-sync/internal/storage"
 )
 
-// mockStorage implements storage.Storage in-memory for testing.
+// mockStorage implements storage.Storage in-memory for testing. Like S3 and
+// R2, an object's ETag is the MD5 of its bytes.
 type mockStorage struct {
 	mu      sync.Mutex
 	objects map[string]mockObject
+
+	// clockAhead is added to the server's LastModified stamp, simulating a
+	// server whose time reads later than this device's (R2 rounding up).
+	clockAhead time.Duration
+	// onUpload runs after an object is stored, before Upload returns.
+	onUpload func(key string)
 }
 
 type mockObject struct {
@@ -35,8 +44,19 @@ func (m *mockStorage) Upload(_ context.Context, key string, data []byte) error {
 	defer m.mu.Unlock()
 	cp := make([]byte, len(data))
 	copy(cp, data)
-	m.objects[key] = mockObject{data: cp, lastModified: time.Now()}
+	m.objects[key] = mockObject{data: cp, lastModified: time.Now().Add(m.clockAhead)}
+	hook := m.onUpload
+	m.mu.Unlock()
+	if hook != nil {
+		hook(key)
+	}
+	m.mu.Lock()
 	return nil
+}
+
+func mockETag(data []byte) string {
+	sum := md5.Sum(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
 func (m *mockStorage) Download(_ context.Context, key string) ([]byte, error) {
@@ -77,6 +97,7 @@ func (m *mockStorage) List(_ context.Context, prefix string) ([]storage.ObjectIn
 				Key:          key,
 				Size:         int64(len(obj.data)),
 				LastModified: obj.lastModified,
+				ETag:         mockETag(obj.data),
 			})
 		}
 	}
@@ -94,6 +115,7 @@ func (m *mockStorage) Head(_ context.Context, key string) (*storage.ObjectInfo, 
 		Key:          key,
 		Size:         int64(len(obj.data)),
 		LastModified: obj.lastModified,
+		ETag:         mockETag(obj.data),
 	}, nil
 }
 

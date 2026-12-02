@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -84,6 +85,14 @@ func NewSyncer(cfg *config.Config, quiet bool) (*Syncer, error) {
 	enc, err := crypto.NewEncryptor(cfg.EncryptionKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create encryptor: %w", err)
+	}
+
+	stateDir := cfg.StateDirOverride
+	if stateDir == "" {
+		stateDir = config.ConfigDirPath()
+	}
+	if err := acquireProcessLock(stateDir, quiet); err != nil {
+		return nil, err
 	}
 
 	// Use overridden state path if provided, otherwise use default
@@ -327,13 +336,11 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 		if !localExists {
 			shouldDownload = true
 		} else if stateFile != nil {
-			// Check if remote is newer than our last known state
-			if remoteObj.LastModified.After(stateFile.Uploaded) {
-				// Remote was updated after we last uploaded
-				// Check if local was also modified
+			if remoteChanged(remoteObj, stateFile) {
+				// Both changed: transcripts are merged in place by
+				// downloadFile; anything else keeps local and saves a copy.
 				localHash, _ := HashFile(filepath.Join(s.claudeDir, localPath))
-				if localHash != stateFile.Hash {
-					// Conflict: both changed
+				if localHash != stateFile.Hash && !isTranscript(localPath) {
 					result.Conflicts = append(result.Conflicts, localPath)
 					s.progress(ProgressEvent{
 						Action: "conflict",
@@ -345,6 +352,10 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 					continue
 				}
 				shouldDownload = true
+			} else if stateFile.RemoteETag == "" && remoteObj.ETag != "" {
+				// Unchanged under the legacy check: adopt the server's metadata
+				// so later pulls compare ETags.
+				s.state.SetRemote(localPath, remoteObj.ETag, remoteObj.LastModified, remoteObj.Size)
 			}
 		} else if localInfo.ModTime().Before(remoteObj.LastModified) {
 			shouldDownload = true
@@ -387,7 +398,7 @@ func (s *Syncer) Pull(ctx context.Context) (*SyncResult, error) {
 					}
 				}
 
-				if err := s.downloadFile(ctx, task.localPath, task.remoteObj.Key, mtime); err != nil {
+				if err := s.downloadFile(ctx, task.localPath, task.remoteObj, mtime); err != nil {
 					s.progress(ProgressEvent{
 						Action: "download",
 						Path:   task.localPath,
@@ -424,11 +435,17 @@ func (s *Syncer) Status(ctx context.Context) ([]FileChange, error) {
 func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 	fullPath := filepath.Join(s.claudeDir, relativePath)
 
-	// Read file
+	// Stat before reading and hash the bytes actually read, so anything a
+	// session appends while the upload runs still counts as a local change.
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		return fmt.Errorf("failed to read file: %w", err)
 	}
+	hash := HashBytes(data)
 
 	// Replace machine-specific paths with portable tokens in session content
 	if IsPortableContentPath(relativePath) {
@@ -453,35 +470,33 @@ func (s *Syncer) uploadFile(ctx context.Context, relativePath string) error {
 		return fmt.Errorf("failed to upload: %w", err)
 	}
 
-	// Update state
-	info, _ := os.Stat(fullPath)
-	hash, _ := HashFile(fullPath)
 	s.state.UpdateFile(relativePath, info, hash)
 	s.state.MarkUploaded(relativePath)
+	if obj, err := s.storage.Head(ctx, remoteKey); err == nil && obj != nil {
+		s.state.SetRemote(relativePath, obj.ETag, obj.LastModified, obj.Size)
+	}
 
 	return nil
 }
 
-// downloadFile downloads and decrypts a file from remote storage.
-// If originalMtime is non-nil, the file's modification time will be restored to that value.
-func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey string, originalMtime *time.Time) error {
-	// Download
+// fetchDecoded downloads, decrypts and decompresses a remote object and turns
+// portable path tokens back into this device's paths.
+func (s *Syncer) fetchDecoded(ctx context.Context, relativePath, remoteKey string) ([]byte, error) {
 	encrypted, err := s.storage.Download(ctx, remoteKey)
 	if err != nil {
-		return fmt.Errorf("failed to download: %w", err)
+		return nil, fmt.Errorf("failed to download: %w", err)
 	}
 
-	// Decrypt
 	data, err := s.encryptor.Decrypt(encrypted)
 	if err != nil {
-		return fmt.Errorf("failed to decrypt: %w", err)
+		return nil, fmt.Errorf("failed to decrypt: %w", err)
 	}
 
 	// Decompress if gzipped (backward-compatible with uncompressed data)
 	if isGzipped(data) {
 		data, err = gzipDecompress(data)
 		if err != nil {
-			return fmt.Errorf("failed to decompress: %w", err)
+			return nil, fmt.Errorf("failed to decompress: %w", err)
 		}
 	}
 
@@ -489,51 +504,113 @@ func (s *Syncer) downloadFile(ctx context.Context, relativePath, remoteKey strin
 	if IsPortableContentPath(relativePath) {
 		data = s.paths.ResolveContent(relativePath, data)
 	}
+	return data, nil
+}
 
-	// Guard against path traversal from crafted remote keys
+// safeLocalPath joins relativePath onto the claude dir, refusing paths that
+// escape it, and creates the parent directory.
+func (s *Syncer) safeLocalPath(relativePath string) (string, error) {
 	fullPath := filepath.Join(s.claudeDir, relativePath)
 	if !strings.HasPrefix(filepath.Clean(fullPath), filepath.Clean(s.claudeDir)+string(filepath.Separator)) {
-		return fmt.Errorf("refusing to write outside %s: %s", s.claudeDir, relativePath)
+		return "", fmt.Errorf("refusing to write outside %s: %s", s.claudeDir, relativePath)
+	}
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0700); err != nil {
+		return "", fmt.Errorf("failed to create directory: %w", err)
+	}
+	return fullPath, nil
+}
+
+// downloadFile downloads and decrypts a file from remote storage.
+// If originalMtime is non-nil, the file's modification time will be restored to that value.
+// Transcripts are never replaced: see applyTranscript.
+func (s *Syncer) downloadFile(ctx context.Context, relativePath string, obj storage.ObjectInfo, originalMtime *time.Time) error {
+	data, err := s.fetchDecoded(ctx, relativePath, obj.Key)
+	if err != nil {
+		return err
+	}
+	fullPath, err := s.safeLocalPath(relativePath)
+	if err != nil {
+		return err
 	}
 
-	// Ensure directory exists
-	dir := filepath.Dir(fullPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("failed to create directory: %w", err)
-	}
-
-	// Transcripts can contain secrets echoed by tools: keep them user-only
-	if err := os.WriteFile(fullPath, data, 0600); err != nil {
-		return fmt.Errorf("failed to write file: %w", err)
-	}
-
-	// Restore original modification time if provided
-	if originalMtime != nil {
-		if err := os.Chtimes(fullPath, *originalMtime, *originalMtime); err != nil {
-			// Log but don't fail - mtime restoration is best-effort
-			s.log("Warning: failed to restore mtime for %s: %v", relativePath, err)
+	if isTranscript(relativePath) {
+		if err := applyTranscript(fullPath, data); err != nil {
+			if errors.Is(err, errTranscriptDiverged) {
+				return s.writeConflictCopy(relativePath, obj, data)
+			}
+			return fmt.Errorf("failed to update transcript: %w", err)
+		}
+	} else {
+		// Transcripts can contain secrets echoed by tools: keep them user-only
+		if err := os.WriteFile(fullPath, data, 0600); err != nil {
+			return fmt.Errorf("failed to write file: %w", err)
+		}
+		if originalMtime != nil {
+			if err := os.Chtimes(fullPath, *originalMtime, *originalMtime); err != nil {
+				// Log but don't fail - mtime restoration is best-effort
+				s.log("Warning: failed to restore mtime for %s: %v", relativePath, err)
+			}
 		}
 	}
 
-	// Update state
-	info, _ := os.Stat(fullPath)
-	hash, _ := HashFile(fullPath)
-	s.state.UpdateFile(relativePath, info, hash)
+	// State records the remote content. If a transcript kept or gained local
+	// lines, its hash differs from that, and the next push uploads it.
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return fmt.Errorf("failed to stat file: %w", err)
+	}
+	s.state.UpdateFile(relativePath, info, HashBytes(data))
 	s.state.MarkUploaded(relativePath)
+	s.state.SetRemote(relativePath, obj.ETag, obj.LastModified, obj.Size)
 
 	return nil
 }
 
 func (s *Syncer) handleConflict(ctx context.Context, relativePath string, remoteObj storage.ObjectInfo) error {
-	s.log("Conflict detected: %s (keeping local, saving remote as .conflict)", relativePath)
-
-	// Download remote version with conflict suffix
-	conflictPath := relativePath + ".conflict." + time.Now().Format("20060102-150405")
-	if err := s.downloadFile(ctx, conflictPath, remoteObj.Key, nil); err != nil {
+	data, err := s.fetchDecoded(ctx, relativePath, remoteObj.Key)
+	if err != nil {
 		return fmt.Errorf("failed to save conflict file: %w", err)
 	}
+	return s.writeConflictCopy(relativePath, remoteObj, data)
+}
 
+// writeConflictCopy keeps local and saves the remote content next to it as
+// <path>.conflict.<timestamp>. The copy is not tracked in sync state. The
+// remote object is recorded as seen so later pulls don't save it again.
+func (s *Syncer) writeConflictCopy(relativePath string, remoteObj storage.ObjectInfo, data []byte) error {
+	s.log("Conflict detected: %s (keeping local, saving remote as .conflict)", relativePath)
+	conflictPath, err := s.safeLocalPath(relativePath + ".conflict." + time.Now().Format("20060102-150405"))
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(conflictPath, data, 0600); err != nil {
+		return fmt.Errorf("failed to save conflict file: %w", err)
+	}
+	s.state.SetRemote(relativePath, remoteObj.ETag, remoteObj.LastModified, remoteObj.Size)
 	return nil
+}
+
+// legacyClockSkew is the tolerance for state entries recorded before remote
+// metadata was stored, which can only compare the server's clock with ours.
+const legacyClockSkew = 2 * time.Second
+
+// remoteChanged reports whether the remote object differs from the one this
+// device last uploaded or downloaded, using the server's own description of
+// that object (ETag, then modification time and size) rather than comparing
+// the server's clock with this device's.
+func remoteChanged(obj storage.ObjectInfo, st *FileState) bool {
+	if st.RemoteETag != "" && obj.ETag != "" {
+		return normalizeETag(obj.ETag) != normalizeETag(st.RemoteETag)
+	}
+	if !st.RemoteModTime.IsZero() {
+		return !obj.LastModified.Truncate(time.Second).Equal(st.RemoteModTime.Truncate(time.Second)) ||
+			obj.Size != st.RemoteSize
+	}
+	return obj.LastModified.After(st.Uploaded.Add(legacyClockSkew))
+}
+
+func normalizeETag(etag string) string {
+	return strings.Trim(strings.TrimPrefix(etag, "W/"), `"`)
 }
 
 // uploadManifest builds and uploads a manifest containing file mtimes from current state.
@@ -733,9 +810,7 @@ func (s *Syncer) PreviewPull(ctx context.Context) (*PullPreview, error) {
 			fp.RemoteOnly = true
 			preview.WouldDownload = append(preview.WouldDownload, fp)
 		} else if stateFile != nil {
-			// Check if remote is newer than our last known state
-			if remoteObj.LastModified.After(stateFile.Uploaded) {
-				// Remote was updated after we last uploaded
+			if remoteChanged(remoteObj, stateFile) {
 				localHash, _ := HashFile(filepath.Join(s.claudeDir, localPath))
 				if localHash != stateFile.Hash {
 					// Conflict: both changed
@@ -813,7 +888,7 @@ func (s *Syncer) Diff(ctx context.Context) ([]DiffEntry, error) {
 			stateFile := s.state.GetFile(relPath)
 			if stateFile != nil {
 				localHash, _ := HashFile(filepath.Join(s.claudeDir, relPath))
-				if localHash != stateFile.Hash || remoteObj.LastModified.After(stateFile.Uploaded) {
+				if localHash != stateFile.Hash || remoteChanged(remoteObj, stateFile) {
 					entries = append(entries, DiffEntry{
 						Path:       relPath,
 						Status:     "modified",

@@ -78,6 +78,14 @@ func TestCompareVersions(t *testing.T) {
 		{"short version strings", "1.0", "1.0.0", 0},
 		{"both zeros", "0.0.0", "0.0.0", 0},
 		{"single component", "2", "1", 1},
+		{"fork build after plain upstream", "1.17.2-wg.1", "1.17.2", 1},
+		{"plain upstream before fork build", "1.17.2", "1.17.2-wg.1", -1},
+		{"fork builds by number", "1.17.2-wg.1", "1.17.2-wg.2", -1},
+		{"fork build ten after nine", "1.17.2-wg.10", "1.17.2-wg.9", 1},
+		{"fork build eleven after ten", "1.17.2-wg.11", "1.17.2-wg.10", 1},
+		{"fork build two before eleven", "1.17.2-wg.2", "1.17.2-wg.11", -1},
+		{"equal fork builds", "1.17.2-wg.2", "1.17.2-wg.2", 0},
+		{"newer upstream beats older fork build", "1.17.2-wg.5", "1.18.0", -1},
 	}
 
 	for _, tt := range tests {

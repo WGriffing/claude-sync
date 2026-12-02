@@ -1,14 +1,20 @@
 name: Build & Release
 
 on:
+  push:
+    tags:
+      - 'v*-wg.*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. v1.2.2)'
+        description: 'Existing tag to release (e.g. v1.17.2-wg.1)'
         required: true
 
 permissions:
   contents: write
+
+env:
+  VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
   build:
@@ -35,16 +41,22 @@ jobs:
             goarch: arm64
             ext: ""
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v6
         with:
-          go-version: '1.21'
+          ref: ${{ env.VERSION }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Test
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: go test ./...
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
         run: |
-          go build -ldflags "-s -w -X main.version=${{ inputs.version }}" \
+          go build -ldflags "-s -w -X main.version=${VERSION}" \
             -o claude-sync-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }} \
             ./cmd/claude-sync
       - uses: actions/upload-artifact@v4
@@ -65,8 +77,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create ${{ inputs.version }} \
-            --repo ${{ github.repository }} \
-            --title "claude-sync ${{ inputs.version }}" \
-            --notes "Cross-platform build including Windows binaries." \
+          gh release create "${VERSION}" \
+            --repo "${{ github.repository }}" \
+            --title "claude-sync ${VERSION}" \
+            --notes "Fork build of [tawanorg/claude-sync](https://github.com/tawanorg/claude-sync). See the README for what differs." \
+            --generate-notes \
             claude-sync-* checksums.txt

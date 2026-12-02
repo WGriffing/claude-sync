@@ -40,6 +40,9 @@ var (
 	quiet   bool
 )
 
+// releaseRepo is the GitHub repository that update and changelog read releases from.
+const releaseRepo = "WGriffing/claude-sync"
+
 // ANSI color codes
 const (
 	colorReset  = "\033[0m"
@@ -98,7 +101,7 @@ func printBanner() {
 	fmt.Printf("%s\n", colorReset)
 
 	fmt.Printf("  %sSync your Claude Code sessions across all your devices.%s\n", colorDim, colorReset)
-	fmt.Printf("  %sIssues & PRs welcome: %shttps://github.com/tawanorg/claude-sync%s\n", colorDim, colorCyan, colorReset)
+	fmt.Printf("  %sIssues & PRs welcome: %shttps://github.com/%s%s\n", colorDim, colorCyan, releaseRepo, colorReset)
 	fmt.Println()
 }
 
@@ -1980,7 +1983,6 @@ Examples:
 				return nil
 			}
 
-			// Compare versions (simple string comparison works for semver)
 			if util.CompareVersions(currentVersion, latestVersion) >= 0 {
 				fmt.Printf("%s✓%s Already up to date (v%s)\n", colorGreen, colorReset, currentVersion)
 				return nil
@@ -2052,7 +2054,7 @@ Examples:
 }
 
 func getLatestRelease() (*GitHubRelease, error) {
-	url := "https://api.github.com/repos/tawanorg/claude-sync/releases/latest"
+	url := "https://api.github.com/repos/" + releaseRepo + "/releases/latest"
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -2649,7 +2651,7 @@ Examples:
 			}
 
 			fmt.Println()
-			fmt.Printf("%sView all releases: %shttps://github.com/tawanorg/claude-sync/releases%s\n", colorDim, colorCyan, colorReset)
+			fmt.Printf("%sView all releases: %shttps://github.com/%s/releases%s\n", colorDim, colorCyan, releaseRepo, colorReset)
 			fmt.Println()
 
 			return nil
@@ -2674,7 +2676,7 @@ type GitHubReleaseWithBody struct {
 }
 
 func getAllReleases(limit int) ([]GitHubReleaseWithBody, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/tawanorg/claude-sync/releases?per_page=%d", limit)
+	url := fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=%d", releaseRepo, limit)
 
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
